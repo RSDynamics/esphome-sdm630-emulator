@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cinttypes>
+#include <cstdio>
 #include <cstring>
 
 #include "esphome/core/hal.h"
@@ -22,9 +23,15 @@ void SDM630Emulator::setup() {
   // Freshness is tracked on the L1 import sensor: the DSMR component republishes it with every
   // telegram (about once per second), even if the value did not change.
   this->power_delivered_[0]->add_on_state_callback([this](float) {
-    this->last_update_ms_ = millis();
+    uint32_t t = millis();
+    if (this->has_data_) {
+      uint32_t gap = t - this->last_update_ms_;
+      if (gap > this->stats_.max_data_gap_ms) this->stats_.max_data_gap_ms = gap;
+    }
+    this->last_update_ms_ = t;
     this->has_data_ = true;
   });
+  this->stats_start_ms_ = millis();
 
   this->listen_ = socket::socket_ip_loop_monitored(SOCK_STREAM, 0);
   if (this->listen_ == nullptr) {
@@ -88,12 +95,49 @@ bool SDM630Emulator::collect_values_(Values *out) {
   return true;
 }
 
-void SDM630Emulator::close_client_(Client &c) {
+void SDM630Emulator::close_client_(Client &c, CloseReason reason) {
   if (c.sock != nullptr) {
+    const char *why = "";
+    bool unexpected = true;
+    switch (reason) {
+      case CloseReason::PEER: why = "closed by peer"; this->stats_.closed_peer++; unexpected = false; break;
+      case CloseReason::ERROR: why = "socket error"; this->stats_.closed_error++; break;
+      case CloseReason::IDLE: why = "idle timeout"; this->stats_.closed_idle++; unexpected = false; break;
+      case CloseReason::EVICTED: why = "evicted for a new client"; this->stats_.closed_evicted++; break;
+      case CloseReason::INVALID: why = "invalid frame"; this->stats_.closed_invalid++; break;
+      case CloseReason::SHORT_WRITE: why = "short write"; this->stats_.closed_short_write++; break;
+    }
+    uint32_t age = millis() - c.connected_at;
+    if (unexpected) {
+      ESP_LOGW(TAG, "Closing %s: %s (connected %" PRIu32 " ms, %" PRIu32 " requests)", c.peer, why, age, c.requests);
+    } else {
+      ESP_LOGD(TAG, "Closing %s: %s (connected %" PRIu32 " ms, %" PRIu32 " requests)", c.peer, why, age, c.requests);
+    }
     c.sock->close();
     c.sock.reset();
   }
   c.len = 0;
+}
+
+void SDM630Emulator::log_stats_(uint32_t now) {
+  uint8_t open = 0;
+  for (auto &c : this->clients_) {
+    if (c.sock != nullptr) open++;
+  }
+  const Stats &s = this->stats_;
+  // A data gap that is still open (no new telegram yet) counts too.
+  uint32_t data_gap = s.max_data_gap_ms;
+  if (this->has_data_ && now - this->last_update_ms_ > data_gap) data_gap = now - this->last_update_ms_;
+  ESP_LOGD(TAG,
+           "Last %" PRIu32 " s: clients=%u accepts=%" PRIu32 " requests=%" PRIu32 " exceptions=%" PRIu32
+           " closed[peer=%" PRIu32 " error=%" PRIu32 " idle=%" PRIu32 " evicted=%" PRIu32 " invalid=%" PRIu32
+           " short_write=%" PRIu32 "] max_request_gap=%" PRIu32 " ms max_data_gap=%" PRIu32
+           " ms max_loop_gap=%" PRIu32 " ms",
+           (now - this->stats_start_ms_) / 1000, open, s.accepts, s.requests, s.exceptions, s.closed_peer,
+           s.closed_error, s.closed_idle, s.closed_evicted, s.closed_invalid, s.closed_short_write,
+           s.max_request_gap_ms, data_gap, s.max_loop_gap_ms);
+  this->stats_ = Stats{};
+  this->stats_start_ms_ = now;
 }
 
 void SDM630Emulator::accept_clients_() {
@@ -121,30 +165,35 @@ void SDM630Emulator::accept_clients_() {
       for (auto &c : this->clients_) {
         if (c.last_active < slot->last_active) slot = &c;
       }
-      this->close_client_(*slot);
+      this->close_client_(*slot, CloseReason::EVICTED);
     }
     ESP_LOGD(TAG, "Accepted %s", peername);
+    this->stats_.accepts++;
     slot->sock = std::move(sock);
     slot->len = 0;
     slot->last_active = millis();
+    slot->connected_at = slot->last_active;
+    slot->last_request = 0;
+    slot->requests = 0;
+    std::snprintf(slot->peer, sizeof(slot->peer), "%s", peername);
   }
 }
 
 void SDM630Emulator::service_client_(Client &c, uint32_t now) {
   if (now - c.last_active > CLIENT_IDLE_TIMEOUT_MS) {
-    ESP_LOGD(TAG, "Closing idle client");
-    this->close_client_(c);
+    this->close_client_(c, CloseReason::IDLE);
     return;
   }
 
   ssize_t n = c.sock->read(c.buf + c.len, sizeof(c.buf) - c.len);
   if (n == 0) {
-    this->close_client_(c);
+    this->close_client_(c, CloseReason::PEER);
     return;
   }
   if (n < 0) {
     if (errno != EWOULDBLOCK && errno != EAGAIN) {
-      this->close_client_(c);
+      ESP_LOGW(TAG, "Read from %s failed: errno %d", c.peer, errno);
+      this->close_client_(c, CloseReason::ERROR);
       return;
     }
   } else {
@@ -155,8 +204,9 @@ void SDM630Emulator::service_client_(Client &c, uint32_t now) {
   while (c.len >= 6) {
     int total = frame_length(c.buf, c.len);
     if (total < 0 || static_cast<size_t>(total) > sizeof(c.buf)) {
-      ESP_LOGW(TAG, "Invalid Modbus frame, closing connection");
-      this->close_client_(c);
+      ESP_LOGW(TAG, "Invalid Modbus frame from %s (%d bytes announced, %u buffered)", c.peer, total,
+               static_cast<unsigned>(c.len));
+      this->close_client_(c, CloseReason::INVALID);
       return;
     }
     if (c.len < static_cast<size_t>(total)) break;  // wait for the rest of the frame
@@ -166,15 +216,35 @@ void SDM630Emulator::service_client_(Client &c, uint32_t now) {
                static_cast<unsigned>((c.buf[8] << 8) | c.buf[9]), static_cast<unsigned>((c.buf[10] << 8) | c.buf[11]));
     }
 
+    // Request cadence per client: a long gap here means the charger did not ask (or its request did
+    // not arrive) while the connection stayed open.
+    this->stats_.requests++;
+    c.requests++;
+    if (c.last_request != 0) {
+      uint32_t gap = now - c.last_request;
+      if (gap > this->stats_.max_request_gap_ms) this->stats_.max_request_gap_ms = gap;
+      if (gap > REQUEST_GAP_WARN_MS) ESP_LOGW(TAG, "No request from %s for %" PRIu32 " ms", c.peer, gap);
+    }
+    c.last_request = now;
+
     Values values;
     bool ok = this->collect_values_(&values);
     uint8_t resp[MAX_RESPONSE_LEN];
     size_t rl = build_response(c.buf, static_cast<size_t>(total), ok ? &values : nullptr, this->unit_id_, resp);
+    if (rl >= 9 && (resp[7] & 0x80)) {
+      this->stats_.exceptions++;
+      // Stale data is logged on its own (state change); log other exceptions, at most every 10 s.
+      if (ok && now - this->last_exception_log_ms_ > 10000) {
+        this->last_exception_log_ms_ = now;
+        ESP_LOGW(TAG, "Exception 0x%02X for fc=%u from %s", resp[8], c.buf[7], c.peer);
+      }
+    }
     if (rl > 0) {
       ssize_t w = c.sock->write(resp, rl);
       if (w != static_cast<ssize_t>(rl)) {
-        ESP_LOGW(TAG, "Short write to client, closing connection");
-        this->close_client_(c);
+        ESP_LOGW(TAG, "Short write to %s (%d of %u bytes, errno %d)", c.peer, static_cast<int>(w),
+                 static_cast<unsigned>(rl), errno);
+        this->close_client_(c, CloseReason::SHORT_WRITE);
         return;
       }
     }
@@ -185,11 +255,21 @@ void SDM630Emulator::service_client_(Client &c, uint32_t now) {
 
 void SDM630Emulator::loop() {
   if (this->listen_ == nullptr) return;
+
+  uint32_t t = millis();
+  if (this->last_loop_ms_ != 0) {
+    uint32_t gap = t - this->last_loop_ms_;
+    if (gap > this->stats_.max_loop_gap_ms) this->stats_.max_loop_gap_ms = gap;
+    if (gap > LOOP_GAP_WARN_MS) ESP_LOGW(TAG, "Main loop did not run for %" PRIu32 " ms", gap);
+  }
+  this->last_loop_ms_ = t;
+
   if (this->listen_->ready()) this->accept_clients_();
-  uint32_t now = millis();
+  uint32_t now = millis();  // taken after accept: last_active of a new client is never newer than now
   for (auto &c : this->clients_) {
     if (c.sock != nullptr) this->service_client_(c, now);
   }
+  if (now - this->stats_start_ms_ >= STATS_INTERVAL_MS) this->log_stats_(now);
 }
 
 }  // namespace sdm630_emulator
