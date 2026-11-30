@@ -66,8 +66,11 @@ void SDM630Emulator::dump_config() {
                 "  Port: %u\n"
                 "  Unit ID: %u\n"
                 "  Max data age: %" PRIu32 " ms\n"
-                "  Nominal voltage: %.0f V",
-                this->port_, this->unit_id_, this->max_age_ms_, this->nominal_voltage_);
+                "  Nominal voltage: %.0f V\n"
+                "  Diagnostics (DEBUG): summary every %" PRIu32 " s, first %u requests of each connection traced\n"
+                "  Diagnostics (WARN): request gap > %" PRIu32 " ms, loop gap > %" PRIu32 " ms",
+                this->port_, this->unit_id_, this->max_age_ms_, this->nominal_voltage_, STATS_INTERVAL_MS / 1000,
+                static_cast<unsigned>(TRACE_REQUESTS), REQUEST_GAP_WARN_MS, LOOP_GAP_WARN_MS);
 }
 
 bool SDM630Emulator::collect_values_(Values *out) {
@@ -107,11 +110,19 @@ void SDM630Emulator::close_client_(Client &c, CloseReason reason) {
       case CloseReason::INVALID: why = "invalid frame"; this->stats_.closed_invalid++; break;
       case CloseReason::SHORT_WRITE: why = "short write"; this->stats_.closed_short_write++; break;
     }
-    uint32_t age = millis() - c.connected_at;
+    uint32_t t = millis();
+    // "silent" = time since we last received anything: a reset right after a normal request means the
+    // charger hung up by itself; a long silence first means it gave up waiting.
     if (unexpected) {
-      ESP_LOGW(TAG, "Closing %s: %s (connected %" PRIu32 " ms, %" PRIu32 " requests)", c.peer, why, age, c.requests);
+      ESP_LOGW(TAG,
+               "Closing %s: %s (connected %" PRIu32 " ms, %" PRIu32 " requests, silent for %" PRIu32
+               " ms, last tid=%u fc=%u addr=%u)",
+               c.peer, why, t - c.connected_at, c.requests, t - c.last_active, c.last_tid, c.last_fc, c.last_addr);
     } else {
-      ESP_LOGD(TAG, "Closing %s: %s (connected %" PRIu32 " ms, %" PRIu32 " requests)", c.peer, why, age, c.requests);
+      ESP_LOGD(TAG,
+               "Closing %s: %s (connected %" PRIu32 " ms, %" PRIu32 " requests, silent for %" PRIu32
+               " ms, last tid=%u fc=%u addr=%u)",
+               c.peer, why, t - c.connected_at, c.requests, t - c.last_active, c.last_tid, c.last_fc, c.last_addr);
     }
     c.sock->close();
     c.sock.reset();
@@ -130,10 +141,10 @@ void SDM630Emulator::log_stats_(uint32_t now) {
   if (this->has_data_ && now - this->last_update_ms_ > data_gap) data_gap = now - this->last_update_ms_;
   ESP_LOGD(TAG,
            "Last %" PRIu32 " s: clients=%u accepts=%" PRIu32 " requests=%" PRIu32 " exceptions=%" PRIu32
-           " closed[peer=%" PRIu32 " error=%" PRIu32 " idle=%" PRIu32 " evicted=%" PRIu32 " invalid=%" PRIu32
+           " tid[repeat=%" PRIu32 " skipped=%" PRIu32 " jump=%" PRIu32 "] closed[peer=%" PRIu32 " error=%" PRIu32 " idle=%" PRIu32 " evicted=%" PRIu32 " invalid=%" PRIu32
            " short_write=%" PRIu32 "] max_request_gap=%" PRIu32 " ms max_data_gap=%" PRIu32
            " ms max_loop_gap=%" PRIu32 " ms",
-           (now - this->stats_start_ms_) / 1000, open, s.accepts, s.requests, s.exceptions, s.closed_peer,
+           (now - this->stats_start_ms_) / 1000, open, s.accepts, s.requests, s.exceptions, s.tid_repeats, s.tid_skipped, s.tid_jumps, s.closed_peer,
            s.closed_error, s.closed_idle, s.closed_evicted, s.closed_invalid, s.closed_short_write,
            s.max_request_gap_ms, data_gap, s.max_loop_gap_ms);
   this->stats_ = Stats{};
@@ -175,6 +186,10 @@ void SDM630Emulator::accept_clients_() {
     slot->connected_at = slot->last_active;
     slot->last_request = 0;
     slot->requests = 0;
+    slot->last_tid = 0;
+    slot->last_fc = 0;
+    slot->last_addr = 0;
+    slot->last_count = 0;
     std::snprintf(slot->peer, sizeof(slot->peer), "%s", peername);
   }
 }
@@ -211,21 +226,49 @@ void SDM630Emulator::service_client_(Client &c, uint32_t now) {
     }
     if (c.len < static_cast<size_t>(total)) break;  // wait for the rest of the frame
 
-    if (total >= 12) {
-      ESP_LOGV(TAG, "Request unit=%u fc=%u addr=%u count=%u", c.buf[6], c.buf[7],
-               static_cast<unsigned>((c.buf[8] << 8) | c.buf[9]), static_cast<unsigned>((c.buf[10] << 8) | c.buf[11]));
+    // MBAP header: transaction id (bytes 0-1), unit (6), function code (7), then address and count.
+    uint16_t tid = static_cast<uint16_t>((c.buf[0] << 8) | c.buf[1]);
+    uint8_t fc = c.buf[7];
+    uint16_t addr = total >= 12 ? static_cast<uint16_t>((c.buf[8] << 8) | c.buf[9]) : 0;
+    uint16_t count = total >= 12 ? static_cast<uint16_t>((c.buf[10] << 8) | c.buf[11]) : 0;
+
+    this->stats_.requests++;
+    c.requests++;
+    if (c.requests <= TRACE_REQUESTS) {
+      ESP_LOGD(TAG, "Request #%" PRIu32 " from %s: tid=%u unit=%u fc=%u addr=%u count=%u", c.requests, c.peer, tid,
+               c.buf[6], fc, addr, count);
     }
 
     // Request cadence per client: a long gap here means the charger did not ask (or its request did
-    // not arrive) while the connection stayed open.
-    this->stats_.requests++;
-    c.requests++;
+    // not arrive) while the connection stayed open. The transaction ids tell which of the two:
+    //   same tid as before  -> the charger repeated a request (it never got our answer)
+    //   tid skipped ahead   -> requests were sent that we never received
+    //   next tid            -> nothing was sent in between (or the answer was lost and it moved on)
     if (c.last_request != 0) {
       uint32_t gap = now - c.last_request;
       if (gap > this->stats_.max_request_gap_ms) this->stats_.max_request_gap_ms = gap;
-      if (gap > REQUEST_GAP_WARN_MS) ESP_LOGW(TAG, "No request from %s for %" PRIu32 " ms", c.peer, gap);
+
+      uint16_t delta = static_cast<uint16_t>(tid - c.last_tid);
+      if (delta == 0) {
+        this->stats_.tid_repeats++;
+      } else if (delta > 1 && delta < 100) {
+        this->stats_.tid_skipped += delta - 1;
+      } else if (delta != 1) {
+        this->stats_.tid_jumps++;
+      }
+
+      if (gap > REQUEST_GAP_WARN_MS) {
+        ESP_LOGW(TAG,
+                 "No request from %s for %" PRIu32 " ms. Before: tid=%u fc=%u addr=%u count=%u. After: tid=%u fc=%u "
+                 "addr=%u count=%u (tid step %u: 0=repeat, 1=next, >1=skipped)",
+                 c.peer, gap, c.last_tid, c.last_fc, c.last_addr, c.last_count, tid, fc, addr, count, delta);
+      }
     }
     c.last_request = now;
+    c.last_tid = tid;
+    c.last_fc = fc;
+    c.last_addr = addr;
+    c.last_count = count;
 
     Values values;
     bool ok = this->collect_values_(&values);

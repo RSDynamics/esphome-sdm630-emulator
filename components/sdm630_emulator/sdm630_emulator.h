@@ -36,6 +36,8 @@ class SDM630Emulator : public Component {
   static constexpr uint32_t REQUEST_GAP_WARN_MS = 3000;  // no request from a connected client
   static constexpr uint32_t LOOP_GAP_WARN_MS = 200;      // main loop did not run
 
+  static constexpr uint8_t TRACE_REQUESTS = 12;  // log the first requests of each connection (DEBUG)
+
   enum class CloseReason : uint8_t { PEER, ERROR, IDLE, EVICTED, INVALID, SHORT_WRITE };
 
   struct Client {
@@ -47,12 +49,22 @@ class SDM630Emulator : public Component {
     uint32_t connected_at{0};
     uint32_t last_request{0};
     uint32_t requests{0};
+    // Last request seen on this connection (Modbus transaction id and what it asked for).
+    uint16_t last_tid{0};
+    uint8_t last_fc{0};
+    uint16_t last_addr{0};
+    uint16_t last_count{0};
   };
 
   struct Stats {
     uint32_t accepts{0};
     uint32_t requests{0};
     uint32_t exceptions{0};
+    // Transaction id sequence: repeat = same id as the previous request (a retry), skipped = ids that
+    // never reached us (request lost, or charger did not send it), jump = non-sequential id.
+    uint32_t tid_repeats{0};
+    uint32_t tid_skipped{0};
+    uint32_t tid_jumps{0};
     uint32_t closed_peer{0};
     uint32_t closed_error{0};
     uint32_t closed_idle{0};
